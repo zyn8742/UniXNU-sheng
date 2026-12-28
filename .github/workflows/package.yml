@@ -366,16 +366,29 @@ jobs:
           fi
           command -v zstd >/dev/null || exit 1
 
-      - name: Ensure glslang
-        timeout-minutes: 49
+      - name: Build pinned glslang with runner CMake
+        timeout-minutes: 35
         run: |
           set -euo pipefail
-          if command -v glslangValidator >/dev/null; then
-            echo "Using installed glslang"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 900 brew install glslang
+          if ! command -v glslangValidator >/dev/null; then
+            src="$RUNNER_TEMP/glslang-src"
+            build="$RUNNER_TEMP/glslang-build"
+            rev=8a85691a0740d390761a1008b4696f57facd02c4
+            git init -q "$src"
+            python3 "$RUNNER_TEMP/retry.py" 120 git -C "$src" fetch --depth=1 https://github.com/KhronosGroup/glslang.git "$rev"
+            git -C "$src" checkout --detach "$rev"
+            test "$(git -C "$src" rev-parse HEAD)" = "$rev"
+            cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=ON
+            cmake --build "$build" --target glslang-standalone --parallel 3
+            mkdir -p "$RUNNER_TEMP/shader-tools"
+            install -m 755 "$build/StandAlone/glslang" "$RUNNER_TEMP/shader-tools/glslangValidator"
+            export PATH="$RUNNER_TEMP/shader-tools:$PATH"
+            echo "$RUNNER_TEMP/shader-tools" >> "$GITHUB_PATH"
           fi
-          command -v glslangValidator >/dev/null || exit 1
+          glslangValidator --version
+          printf '%s\n' '#version 450' 'void main(){gl_Position=vec4(0.0);}' > "$RUNNER_TEMP/smoke.vert"
+          glslangValidator -V "$RUNNER_TEMP/smoke.vert" -o "$RUNNER_TEMP/smoke.spv"
+          test -s "$RUNNER_TEMP/smoke.spv"
 
       - name: Ensure rustup
         timeout-minutes: 26
