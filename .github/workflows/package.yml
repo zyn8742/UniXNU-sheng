@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -247,7 +247,7 @@ jobs:
           PY
 
       - name: Locate installed LLVM without upgrading Homebrew
-        timeout-minutes: 4
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           prefix="$(brew --prefix)/opt"
@@ -260,7 +260,10 @@ jobs:
             done
             if [ "$ok" = 1 ]; then chosen="$dir"; break; fi
           done
-          [ -n "$chosen" ] || { echo "::error::No complete preinstalled LLVM toolchain"; exit 1; }
+          if [ -z "$chosen" ]; then
+            python3 "$RUNNER_TEMP/retry.py" 330 brew install --force-bottle llvm
+            chosen="$(brew --prefix llvm)"
+          fi
           "$chosen/bin/clang" --version
           "$chosen/bin/llvm-config" --version
           echo "LLVM_PREFIX=$chosen" >> "$GITHUB_ENV"
