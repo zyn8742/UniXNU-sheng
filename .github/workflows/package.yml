@@ -58,8 +58,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
-  cancel-in-progress: true
+  group: boot-only-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  cancel-in-progress: false
 
 jobs:
   package:
@@ -369,47 +369,6 @@ jobs:
         with:
           name: encrypted-boot-12gb
           path: boot.tar.age
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-  root-image:
-    runs-on: macos-26-intel
-    timeout-minutes: 180
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: device
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: UniXNU/UniXNU
-          ref: 45d3308c932cc32ee3b604900ed4e347a4ba59d1
-          path: UniXNU
-          persist-credentials: false
-      - name: Prepare image tools
-        run: |
-          set -euo pipefail
-          df -h .
-          command -v aea
-          command -v hdiutil
-          brew install age blacktop/tap/ipsw
-          command -v ipsw
-      - name: Build from the pinned Apple IPSW and encrypt for local retrieval
-        working-directory: UniXNU
-        run: |
-          set -euo pipefail
-          ./unixnu build userdata -D ../device --os macos-27 --dry-run
-          ./unixnu build userdata -D ../device --os macos-27
-          cd out/sheng/macos-27.3-26C5035r/sheng_macos/userdata
-          test -s userdata-root.img
-          tar -cf - userdata-root.img userdata-root.json | age -r age1962h4wzjlhz4dmruvu8gvm3m75zdp4jmhsas755rhcj0slj6zpasr4haj2 -o "$GITHUB_WORKSPACE/root.tar.age"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-root-26C5035r
-          path: root.tar.age
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
