@@ -246,27 +246,25 @@ jobs:
           sys.exit(1)
           PY
 
-      - name: Ensure llvm
-        timeout-minutes: 26
+      - name: Locate installed LLVM without upgrading Homebrew
+        timeout-minutes: 4
         run: |
           set -euo pipefail
-          if [ -x "$(brew --prefix llvm)/bin/clang" ] && [ -x "$(brew --prefix llvm)/bin/llvm-lib" ] && [ -x "$(brew --prefix llvm)/bin/llvm-rc" ] && [ -x "$(brew --prefix llvm)/bin/llvm-nm" ] && [ -x "$(brew --prefix llvm)/bin/llvm-objcopy" ]; then
-            echo "Using installed llvm"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install llvm
-          fi
-          [ -x "$(brew --prefix llvm)/bin/clang" ] && [ -x "$(brew --prefix llvm)/bin/llvm-lib" ] && [ -x "$(brew --prefix llvm)/bin/llvm-rc" ] && [ -x "$(brew --prefix llvm)/bin/llvm-nm" ] && [ -x "$(brew --prefix llvm)/bin/llvm-objcopy" ] || exit 1
-
-      - name: Ensure lld
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if [ -x "$(brew --prefix lld)/bin/lld-link" ]; then
-            echo "Using installed lld"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install lld
-          fi
-          [ -x "$(brew --prefix lld)/bin/lld-link" ] || exit 1
+          prefix="$(brew --prefix)/opt"
+          chosen=""
+          for dir in "$prefix/llvm" "$prefix/llvm@22" "$prefix/llvm@20" "$prefix"/llvm@*; do
+            [ -d "$dir/bin" ] || continue
+            ok=1
+            for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-config; do
+              [ -x "$dir/bin/$t" ] || ok=0
+            done
+            if [ "$ok" = 1 ]; then chosen="$dir"; break; fi
+          done
+          [ -n "$chosen" ] || { echo "::error::No complete preinstalled LLVM toolchain"; exit 1; }
+          "$chosen/bin/clang" --version
+          "$chosen/bin/llvm-config" --version
+          echo "LLVM_PREFIX=$chosen" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$chosen/bin/llvm-config" >> "$GITHUB_ENV"
 
       - name: Ensure bison
         timeout-minutes: 26
@@ -290,16 +288,17 @@ jobs:
           fi
           [ -x "$(brew --prefix openssl@3)/bin/openssl" ] || exit 1
 
-      - name: Ensure cmake
-        timeout-minutes: 26
+      - name: Use runner CMake or install a binary wheel
+        timeout-minutes: 12
         run: |
           set -euo pipefail
-          if command -v cmake >/dev/null; then
-            echo "Using installed cmake"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install cmake
+          if ! command -v cmake >/dev/null; then
+            python3 -m venv "$RUNNER_TEMP/cmake-env"
+            python3 "$RUNNER_TEMP/retry.py" 180 "$RUNNER_TEMP/cmake-env/bin/pip" install --only-binary=:all: cmake
+            echo "$RUNNER_TEMP/cmake-env/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/cmake-env/bin:$PATH"
           fi
-          command -v cmake >/dev/null || exit 1
+          cmake --version
 
       - name: Ensure ninja
         timeout-minutes: 26
@@ -368,13 +367,13 @@ jobs:
           command -v zstd >/dev/null || exit 1
 
       - name: Ensure glslang
-        timeout-minutes: 26
+        timeout-minutes: 49
         run: |
           set -euo pipefail
           if command -v glslangValidator >/dev/null; then
             echo "Using installed glslang"
           else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install glslang
+            python3 "$RUNNER_TEMP/retry.py" 900 brew install glslang
           fi
           command -v glslangValidator >/dev/null || exit 1
 
@@ -411,27 +410,6 @@ jobs:
           fi
           command -v age >/dev/null || exit 1
 
-      - name: Configure LLVM and Bison
-        timeout-minutes: 3
-        run: |
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-
       - name: Prepare pinned Rust toolchain
         timeout-minutes: 20
         run: |
@@ -450,6 +428,37 @@ jobs:
             python3 "$RUNNER_TEMP/retry.py" 330 rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           fi
           rustup default "$RUST_CHANNEL"
+
+      - name: Bind versioned LLVM paths and test ARM64 UEFI linking
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          TOOLS="$GITHUB_WORKSPACE/uefi-toolchain"
+          mkdir -p "$TOOLS"
+          for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -s "$LLVM_PREFIX/bin/$t" "$TOOLS/$t"
+          done
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          rustlld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+          for linker in "$LLVM_PREFIX/bin/lld-link" "$(brew --prefix)/opt/lld/bin/lld-link" "$rustlld"; do
+            if [ -x "$linker" ]; then ln -s "$linker" "$TOOLS/lld-link"; break; fi
+          done
+          "$TOOLS/lld-link" --version
+          echo 'void entry(void) {}' > "$RUNNER_TEMP/linktest.c"
+          "$TOOLS/clang" --target=aarch64-pc-windows-msvc -ffreestanding -c "$RUNNER_TEMP/linktest.c" -o "$RUNNER_TEMP/linktest.obj"
+          "$TOOLS/lld-link" /machine:arm64 /entry:entry /subsystem:efi_application /nodefaultlib "/out:$RUNNER_TEMP/linktest.efi" "$RUNNER_TEMP/linktest.obj"
+          file "$RUNNER_TEMP/linktest.efi"
+          test -s "$RUNNER_TEMP/linktest.efi"
+          # Device scripts query the unversioned Homebrew opt directory.
+          opt="$(brew --prefix)/opt/llvm"
+          if [ ! -e "$opt" ] && [ ! -L "$opt" ]; then ln -s "$LLVM_PREFIX" "$opt"; fi
+          test -x "$(brew --prefix llvm)/bin/llvm-objcopy"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "CLANG_BIN=$TOOLS/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$GITHUB_WORKSPACE/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$GITHUB_WORKSPACE/NativeMetal" >> "$GITHUB_ENV"
 
       - name: Validate build tools and free space
         timeout-minutes: 3
