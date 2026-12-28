@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -354,32 +354,62 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
-      - uses: actions/cache/save@v4
-        if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
 
-      - name: installation seed backup
-        if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        uses: actions/upload-artifact@v4
+      - name: Encrypt installation files for local retrieval
+        env:
+          OUT: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          brew install age
+          cd "$OUT"
+          test -s boot/boot-12gb.img
+          test -s runtime/data.dbr
+          tar -cf - boot/boot-12gb.img payload/payload.img kernel/kernel.macho package.manifest.json runtime/data.dbr runtime/inputs.json | age -r age1962h4wzjlhz4dmruvu8gvm3m75zdp4jmhsas755rhcj0slj6zpasr4haj2 -o "$GITHUB_WORKSPACE/boot.tar.age"
+      - uses: actions/upload-artifact@v4
         with:
-          name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-
-      - name: images
-        uses: actions/upload-artifact@v4
-        with:
-          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
+          name: encrypted-boot-12gb
+          path: boot.tar.age
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
-            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
-            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
-            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+
+  root-image:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 45d3308c932cc32ee3b604900ed4e347a4ba59d1
+          path: UniXNU
+          persist-credentials: false
+      - name: Prepare image tools
+        run: |
+          set -euo pipefail
+          df -h .
+          command -v aea
+          command -v hdiutil
+          brew install age blacktop/tap/ipsw
+          command -v ipsw
+      - name: Build from the pinned Apple IPSW and encrypt for local retrieval
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu build userdata -D ../device --os macos-27 --dry-run
+          ./unixnu build userdata -D ../device --os macos-27
+          cd out/sheng/macos-27.3-26C5035r/sheng_macos/userdata
+          test -s userdata-root.img
+          tar -cf - userdata-root.img userdata-root.json | age -r age1962h4wzjlhz4dmruvu8gvm3m75zdp4jmhsas755rhcj0slj6zpasr4haj2 -o "$GITHUB_WORKSPACE/root.tar.age"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-root-26C5035r
+          path: root.tar.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
