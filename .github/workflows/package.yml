@@ -66,7 +66,10 @@ jobs:
     runs-on: macos-26-intel
     timeout-minutes: 360
     env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
+      HOMEBREW_MAKE_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -208,9 +211,209 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: tools
+      - name: Check runner resources and installed tools
+        timeout-minutes: 3
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          set -euo pipefail
+          df -h .
+          sysctl hw.memsize hw.ncpu
+          vm_stat
+          brew list --versions
+          cat > "$RUNNER_TEMP/retry.py" <<'PY'
+          import os, signal, subprocess, sys, time
+          limit = int(sys.argv[1])
+          for attempt in range(1, 4):
+              print('Attempt', attempt, *sys.argv[2:], flush=True)
+              proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+              try:
+                  code = proc.wait(timeout=limit)
+              except subprocess.TimeoutExpired:
+                  print('Timed out after', limit, 'seconds', flush=True)
+                  for sig in (signal.SIGTERM, signal.SIGKILL):
+                      try:
+                          os.killpg(proc.pid, sig)
+                      except ProcessLookupError:
+                          break
+                      time.sleep(2)
+                  proc.wait()
+                  code = 124
+              if code == 0:
+                  sys.exit(0)
+              subprocess.run(['df', '-h', '.'])
+              subprocess.run(['vm_stat'])
+              if attempt < 3:
+                  time.sleep(10 * attempt)
+          sys.exit(1)
+          PY
+
+      - name: Ensure llvm
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if [ -x "$(brew --prefix llvm)/bin/clang" ] && [ -x "$(brew --prefix llvm)/bin/llvm-lib" ] && [ -x "$(brew --prefix llvm)/bin/llvm-rc" ] && [ -x "$(brew --prefix llvm)/bin/llvm-nm" ] && [ -x "$(brew --prefix llvm)/bin/llvm-objcopy" ]; then
+            echo "Using installed llvm"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install llvm
+          fi
+          [ -x "$(brew --prefix llvm)/bin/clang" ] && [ -x "$(brew --prefix llvm)/bin/llvm-lib" ] && [ -x "$(brew --prefix llvm)/bin/llvm-rc" ] && [ -x "$(brew --prefix llvm)/bin/llvm-nm" ] && [ -x "$(brew --prefix llvm)/bin/llvm-objcopy" ] || exit 1
+
+      - name: Ensure lld
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if [ -x "$(brew --prefix lld)/bin/lld-link" ]; then
+            echo "Using installed lld"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install lld
+          fi
+          [ -x "$(brew --prefix lld)/bin/lld-link" ] || exit 1
+
+      - name: Ensure bison
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if [ -x "$(brew --prefix bison)/bin/bison" ]; then
+            echo "Using installed bison"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install bison
+          fi
+          [ -x "$(brew --prefix bison)/bin/bison" ] || exit 1
+
+      - name: Ensure openssl@3
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if [ -x "$(brew --prefix openssl@3)/bin/openssl" ]; then
+            echo "Using installed openssl@3"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install openssl@3
+          fi
+          [ -x "$(brew --prefix openssl@3)/bin/openssl" ] || exit 1
+
+      - name: Ensure cmake
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v cmake >/dev/null; then
+            echo "Using installed cmake"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install cmake
+          fi
+          command -v cmake >/dev/null || exit 1
+
+      - name: Ensure ninja
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v ninja >/dev/null; then
+            echo "Using installed ninja"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install ninja
+          fi
+          command -v ninja >/dev/null || exit 1
+
+      - name: Ensure pkgconf
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v pkgconf >/dev/null; then
+            echo "Using installed pkgconf"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install pkgconf
+          fi
+          command -v pkgconf >/dev/null || exit 1
+
+      - name: Ensure dtc
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v dtc >/dev/null && command -v fdtget >/dev/null && command -v fdtput >/dev/null; then
+            echo "Using installed dtc"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install dtc
+          fi
+          command -v dtc >/dev/null && command -v fdtget >/dev/null && command -v fdtput >/dev/null || exit 1
+
+      - name: Ensure mtools
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v mformat >/dev/null && command -v mcopy >/dev/null; then
+            echo "Using installed mtools"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install mtools
+          fi
+          command -v mformat >/dev/null && command -v mcopy >/dev/null || exit 1
+
+      - name: Ensure unifdef
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v unifdef >/dev/null; then
+            echo "Using installed unifdef"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install unifdef
+          fi
+          command -v unifdef >/dev/null || exit 1
+
+      - name: Ensure zstd
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v zstd >/dev/null; then
+            echo "Using installed zstd"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install zstd
+          fi
+          command -v zstd >/dev/null || exit 1
+
+      - name: Ensure glslang
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v glslangValidator >/dev/null; then
+            echo "Using installed glslang"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install glslang
+          fi
+          command -v glslangValidator >/dev/null || exit 1
+
+      - name: Ensure rustup
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null; then
+            echo "Using installed rustup"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install rustup
+          fi
+          command -v rustup >/dev/null || exit 1
+
+      - name: Ensure blacktop/tap/ipsw
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v ipsw >/dev/null; then
+            echo "Using installed blacktop/tap/ipsw"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install blacktop/tap/ipsw
+          fi
+          command -v ipsw >/dev/null || exit 1
+
+      - name: Ensure age
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          if command -v age >/dev/null; then
+            echo "Using installed age"
+          else
+            python3 "$RUNNER_TEMP/retry.py" 450 brew install age
+          fi
+          command -v age >/dev/null || exit 1
+
+      - name: Configure LLVM and Bison
+        timeout-minutes: 3
+        run: |
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
@@ -229,6 +432,9 @@ jobs:
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
+      - name: Prepare pinned Rust toolchain
+        timeout-minutes: 20
+        run: |
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
             PARSED=$(python3 - <<'PY'
@@ -240,10 +446,16 @@ jobs:
             )
             [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
           fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          if ! rustup component list --installed --toolchain "$RUST_CHANNEL" 2>/dev/null | grep -q '^rust-src'; then
+            python3 "$RUNNER_TEMP/retry.py" 330 rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          fi
           rustup default "$RUST_CHANNEL"
 
-          # Fail fast, naming the tool, before building.
+      - name: Validate build tools and free space
+        timeout-minutes: 3
+        run: |
+          df -h .
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
                    mformat mcopy ipsw unifdef zstd; do
@@ -360,7 +572,7 @@ jobs:
           OUT: ${{ steps.refs.outputs.work_dir }}
         run: |
           set -euo pipefail
-          brew install age
+          command -v age
           cd "$OUT"
           test -s boot/boot-12gb.img
           test -s runtime/data.dbr
