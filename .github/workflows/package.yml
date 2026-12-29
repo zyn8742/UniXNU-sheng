@@ -51,7 +51,7 @@ jobs:
           for i in {1..80}; do
             id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" --jq 'select(.draft == true) | .assets[] | select(.name=="template.age" and .state=="uploaded" and .size<24000000) | .id')
             if [ -n "$id" ]; then
-              gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > template.age
+              curl --fail --silent --show-error --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/octet-stream' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id" -o template.age
               exit 0
             fi
             sleep 10
@@ -87,3 +87,4 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
