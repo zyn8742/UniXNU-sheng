@@ -30,7 +30,11 @@ jobs:
           curl --retry 2 -fsSL https://raw.githubusercontent.com/UniXNU/DarwinBoot/e27fa7b0708023282b7bc9850e2b913efe96b51c/Test/packed_ramdisk.py -o drivers/DarwinBoot/Test/packed_ramdisk.py
           echo 'f9caab5325a6146a18e1d2913e1f16c248ec601a07a2621ac2d51e1473526916  scripts/seed-data-grow.py' | shasum -a 256 -c -
           echo 'efb5fac21ae94dcb1aecd47da2b73a7112b487e43692ac6396858552d27a0e48  drivers/DarwinBoot/Test/packed_ramdisk.py' | shasum -a 256 -c -
-          command -v age || brew install age
+          curl -fsSL --max-time 60 --retry 2 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz -o age.tgz
+          echo '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  age.tgz' | shasum -a 256 -c -
+          tar -xzf age.tgz age/age age/age-keygen
+          export PATH="$PWD/age:$PATH"
+          echo "$PWD/age" >> "$GITHUB_PATH"
           umask 077
           age-keygen -o "$RUNNER_TEMP/session" 2>/dev/null
           age-keygen -y "$RUNNER_TEMP/session" > recipient.txt
