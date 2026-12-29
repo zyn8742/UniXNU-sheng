@@ -15,7 +15,7 @@ permissions:
 jobs:
   grow:
     if: github.repository == 'zyn8742/UniXNU-sheng' && github.ref == 'refs/heads/package-intel-160' && inputs.data_size_gib == '210'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
