@@ -203,7 +203,7 @@ jobs:
           INIT: ${{ inputs.init_data }}
         run: |
           set -euo pipefail
-          test "$OS-$PAGE-$RAM-$DATA_SIZE-$INIT" = macos-16k-12gb-136-true
+          test "$OS-$PAGE-$RAM-$DATA_SIZE-$INIT" = macos-16k-12gb-100-true
           python3 - <<'PY'
           import subprocess, re, pathlib
           pins = pathlib.Path("device/configs/companion-pins.toml").read_text()
@@ -320,6 +320,7 @@ jobs:
           (cd build/tablet-ui && shasum -a 256 -c SHA256SUMS)
           COPYFILE_DISABLE=1 tar -czf "$GITHUB_WORKSPACE/tablet-ui.tar.gz" -C build tablet-ui
           python3 scripts/select-tablet-profile.py rotation
+          python3 scripts/dual-root.py prepare
 
       - name: package
         working-directory: device
@@ -350,6 +351,7 @@ jobs:
             args+=(--init-data)
           fi
           scripts/package.sh "${args[@]}"
+          python3 scripts/dual-root.py verify
 
       - name: Encrypt installation files for local retrieval
         env:
@@ -363,7 +365,7 @@ jobs:
           import struct
           with open("runtime/data.dbr","rb") as f:
               magic, version, block, size, count = struct.unpack("<8sIIQQ", f.read(32))
-          if (magic,version,block,size) != (b"DBRDISK1",1,4096,136*2**30) or not count:
+          if (magic,version,block,size) != (b"DBRDISK1",1,4096,100*2**30) or not count:
               raise SystemExit("Unexpected Data geometry")
           PY
           shasum -a 256 runtime/data.dbr > "$GITHUB_WORKSPACE/seed.sha256"
@@ -378,7 +380,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      - name: Build three-layer fallback using the same Data volume
+      - name: Build four-layer fallback using the same Data volume
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
@@ -408,6 +410,7 @@ jobs:
           fi
           python3 scripts/select-tablet-profile.py multilayer
           scripts/package.sh "${args[@]}"
+          python3 scripts/dual-root.py verify
 
       - name: Check Data identity and encrypt fallback
         env:

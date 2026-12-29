@@ -21,7 +21,7 @@ elif sys.argv[1:] == ["multilayer"]:
         if data.count(mark) != 1:
             raise SystemExit("Rotation marker mismatch: " + mark)
         data = "".join(line for line in data.splitlines(keepends=True) if mark not in line)
-    marker = "if MACOS:\n    # Route B1 Phase R0:"
+    marker = "    # Route B1 Phase R0:"
     if code.count(marker) != 1:
         raise SystemExit("Rotation build hook mismatch")
     first = code.index(marker)

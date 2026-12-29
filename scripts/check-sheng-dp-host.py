@@ -188,9 +188,68 @@ for marker in (
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
-cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
-if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
-    raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')
+# Querying timing during a flip cannot clear either timer. Clearing twice
+# releases the family request once, while the hardware flip remains pinned.
+latch = ext_src[ext_src.index('    void checkLatchComplete()'):ext_src.index('    void finishTransfer(')]
+queue = ext_src[ext_src.index('    void resetSwapQueue('):ext_src.index('    IOReturn collectCompletionReports(')]
+hooks = r'''
+#include <cassert>
+#include <cstdint>
+#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
+struct Timer {
+    unsigned cancels=0, arms=0;
+    void cancelTimeout() { ++cancels; }
+    void setTimeoutUS(unsigned) { ++arms; }
+};
+struct OriginalLegacySwapRequest {};
+struct IOMobileFramebufferLegacy {
+    unsigned clears=0;
+    virtual bool are_timings_enabled() const=0;
+    virtual void clear_up_swap_queue_gated() { ++clears; }
+};
+struct Test : IOMobileFramebufferLegacy {
+    bool pendingDpuStop=false, connected=true, transferred=true, detachedLatch=false, fenceCaptured=true;
+    bool pending=true;
+    int shownSlot=0, pendingSlot=1;
+    unsigned fenceTarget=1, fenceSince=1, latchFrameCount=20, count=20, kicks=0;
+    uint64_t latchStart=0;
+    Timer fence, latch;
+    Timer *fenceTimer=&fence, *latchTimer=&latch;
+    OriginalLegacySwapRequest request;
+    const OriginalLegacySwapRequest *latchRequest=&request, *fenceFor=&request;
+    uint64_t mach_absolute_time() { return 1000; }
+    void absolutetime_to_nanoseconds(uint64_t n, uint64_t *out) { *out=n; }
+    bool sheng_dp_dpu_flush_pending() { return pending; }
+    uint32_t sheng_dp_dpu_frame_count() { return count; }
+    void clearValidated() {}
+    void kickSwapQueue() { ++kicks; }
+    void finishTransfer(const OriginalLegacySwapRequest *) { assert(false); }
+''' + latch + queue + r'''
+};
+int main() {
+    Test t;
+    assert(!t.are_timings_enabled() && t.latchRequest && !t.fence.cancels && !t.latch.cancels);
+    t.clear_up_swap_queue_gated();
+    t.clear_up_swap_queue_gated();
+    assert(t.clears==2 && t.detachedLatch && !t.latchRequest && !t.fenceFor);
+    assert(t.fence.cancels==2 && !t.latch.cancels && t.shownSlot==0 && t.pendingSlot==1);
+    t.checkLatchComplete();
+    t.pending=false;
+    t.checkLatchComplete();
+    assert(t.latch.arms==2 && !t.kicks && t.pendingSlot==1);
+    ++t.count;
+    t.checkLatchComplete();
+    t.checkLatchComplete();
+    assert(!t.detachedLatch && t.shownSlot==1 && t.pendingSlot==-1 && t.kicks==1);
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sheng-dp-queue-') as tmp:
+    exe = Path(tmp) / 'queue'
+    subprocess.run(['c++', '-x', 'c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-', '-o', exe], input=hooks, text=True, check=True)
+    subprocess.run([exe], check=True)
+    print('PASS external timing query and repeated cancellation with an outstanding CTL_1 flush')
+
 if 'native_legacy_ioav_color(2, 8, 0, 0, 0, 16,' in ext_src:
     raise SystemExit('FAIL: ShengExternalDisplay.cpp must NOT use Colorimetry=16 (triggers b3a8/mtlFmt=550 crash on external display)')
 
@@ -260,7 +319,11 @@ def extract_brace_block(src, signature):
 # Exercise real ShengExternalDisplay stop-pin (B1) and UBWC slot-matching/selection (M7/M8) methods.
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
+    if ext_src.count("= extSurfaceStride(surface, fmt, planes);") != 2:
+        raise SystemExit("external validation and submission must agree on the pitch")
     ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
+            '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
@@ -287,6 +350,10 @@ struct OSObject {
     void retain() { ++refs; }
     void release() { assert(refs > 0); --refs; }
 };
+static uint64_t planePitch = 15360u;
+static uint64_t native_legacy_surface_stride(OSObject *) { return 3840u; }
+static uint64_t (*native_legacy_surface_plane_stride)(OSObject *, uint32_t) =
+    [](OSObject *, uint32_t i) { assert(i == 0u); return planePitch; };
 struct IOMemoryDescriptor : OSObject {
     uint64_t pa = 0;
     uint64_t len = 4096;
@@ -373,7 +440,7 @@ struct ExtHarness {
     int pendingSlot = -1;
     uint32_t activeWidth = 1920u;
     uint32_t activeHeight = 1080u;
-    bool pendingDpuStop = false;
+    bool pendingDpuStop = false, detachedLatch = true;
     IOTimerEventSource timer{};
     IOTimerEventSource *stopRetryTimer = &timer;
 #include "ext_methods.inc"
@@ -382,6 +449,15 @@ struct ExtHarness {
 int main() {
     ExtHarness h{};
     OSObject surf{};
+    // One-plane &BGA on 26C5035r reports width as its top-level stride.
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 15360u);
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x42475241u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x52476841u, 0u) == 3840u);
+    planePitch = 0u;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
+    native_legacy_surface_plane_stride = nullptr;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
     IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
     const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
     IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;
@@ -414,13 +490,13 @@ int main() {
     gStopSucceeds = false;
     const unsigned unmapsBefore = gUnmaps;
     assert(!h.tryStopDpuAndReleaseSlots());
-    assert(h.pendingDpuStop && h.timer.timeouts == 1u && h.timer.lastMs == 100u);
+    assert(h.pendingDpuStop && h.detachedLatch && h.timer.timeouts == 1u && h.timer.lastMs == 100u);
     assert(gUnmaps == unmapsBefore && h.directSlots[s1].surface == &surf && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
 
     // 5. Once stop succeeds, tryStopDpuAndReleaseSlots() cancels retry and cleanly releases all slots.
     gStopSucceeds = true;
     assert(h.tryStopDpuAndReleaseSlots());
-    assert(!h.pendingDpuStop && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
+    assert(!h.pendingDpuStop && !h.detachedLatch && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
     assert(gSlotMapped[4] == 0u && gSlotMapped[5] == 0u && gSlotMapped[6] == 0u);
     assert(surf.refs == 1 && linMem.refs == 1 && linMem.prepares == 0);
     assert(compA.refs == 1 && compA.prepares == 0 && compB.refs == 1 && compB.prepares == 0);
