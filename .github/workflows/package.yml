@@ -58,21 +58,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: boot-only-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
   cancel-in-progress: false
 
 jobs:
   package:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 360
     env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALL_UPGRADE: "1"
-      HOMEBREW_MAKE_JOBS: "2"
+      HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           path: device
           submodules: recursive
 
@@ -177,22 +175,43 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: UniXNU/UniXNU
           ref: ${{ steps.refs.outputs.unixnu_ref }}
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: UniXNU/NativeMetal
           ref: ${{ steps.refs.outputs.nativemetal_ref }}
           path: NativeMetal
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: UniXNU/uefi-sheng
           ref: ${{ steps.refs.outputs.uefi_ref }}
           path: uefi-sheng
           submodules: false
 
+      - name: Check the dedicated installation profile and pinned sources
+        env:
+          DATA_SIZE: ${{ inputs.data_size_gib }}
+          RAM: ${{ inputs.ram }}
+          OS: ${{ inputs.os }}
+          PAGE: ${{ inputs.page_size }}
+          INIT: ${{ inputs.init_data }}
+        run: |
+          set -euo pipefail
+          test "$OS-$PAGE-$RAM-$DATA_SIZE-$INIT" = macos-16k-12gb-136-true
+          python3 - <<'PY'
+          import subprocess, re, pathlib
+          pins = pathlib.Path("device/configs/companion-pins.toml").read_text()
+          for directory, name in [("UniXNU","unixnu"),("NativeMetal","nativemetal"),("uefi-sheng","uefi")]:
+              actual = subprocess.check_output(["git","-C",directory,"rev-parse","HEAD"], text=True).strip()
+              if actual != re.search(r'commit = "([a-f0-9]{40})"', pins.split("[companion."+name+"]",1)[1].split("[",1)[0]).group(1):
+                  raise SystemExit(f"Companion pin mismatch for {directory}")
+          PY
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -211,224 +230,28 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Check runner resources and installed tools
-        timeout-minutes: 3
+      - name: tools
+        timeout-minutes: 40
         run: |
-          set -euo pipefail
-          df -h .
-          sysctl hw.memsize hw.ncpu
-          vm_stat
-          brew list --versions
-          cat > "$RUNNER_TEMP/retry.py" <<'PY'
-          import os, signal, subprocess, sys, time
-          limit = int(sys.argv[1])
-          for attempt in range(1, 4):
-              print('Attempt', attempt, *sys.argv[2:], flush=True)
-              proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
-              try:
-                  code = proc.wait(timeout=limit)
-              except subprocess.TimeoutExpired:
-                  print('Timed out after', limit, 'seconds', flush=True)
-                  for sig in (signal.SIGTERM, signal.SIGKILL):
-                      try:
-                          os.killpg(proc.pid, sig)
-                      except ProcessLookupError:
-                          break
-                      time.sleep(2)
-                  proc.wait()
-                  code = 124
-              if code == 0:
-                  sys.exit(0)
-              subprocess.run(['df', '-h', '.'])
-              subprocess.run(['vm_stat'])
-              if attempt < 3:
-                  time.sleep(10 * attempt)
-          sys.exit(1)
-          PY
-
-      - name: Locate installed LLVM without upgrading Homebrew
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          prefix="$(brew --prefix)/opt"
-          chosen=""
-          for dir in "$prefix/llvm" "$prefix/llvm@22" "$prefix/llvm@20" "$prefix"/llvm@*; do
-            [ -d "$dir/bin" ] || continue
-            ok=1
-            for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-config; do
-              [ -x "$dir/bin/$t" ] || ok=0
-            done
-            if [ "$ok" = 1 ]; then chosen="$dir"; break; fi
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang age
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
-          if [ -z "$chosen" ]; then
-            python3 "$RUNNER_TEMP/retry.py" 330 brew install --force-bottle llvm
-            chosen="$(brew --prefix llvm)"
-          fi
-          "$chosen/bin/clang" --version
-          "$chosen/bin/llvm-config" --version
-          echo "LLVM_PREFIX=$chosen" >> "$GITHUB_ENV"
-          echo "LLVM_CONFIG=$chosen/bin/llvm-config" >> "$GITHUB_ENV"
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
-      - name: Ensure bison
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if [ -x "$(brew --prefix bison)/bin/bison" ]; then
-            echo "Using installed bison"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install bison
-          fi
-          [ -x "$(brew --prefix bison)/bin/bison" ] || exit 1
-
-      - name: Ensure openssl@3
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if [ -x "$(brew --prefix openssl@3)/bin/openssl" ]; then
-            echo "Using installed openssl@3"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install openssl@3
-          fi
-          [ -x "$(brew --prefix openssl@3)/bin/openssl" ] || exit 1
-
-      - name: Use runner CMake or install a binary wheel
-        timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          if ! command -v cmake >/dev/null; then
-            python3 -m venv "$RUNNER_TEMP/cmake-env"
-            python3 "$RUNNER_TEMP/retry.py" 180 "$RUNNER_TEMP/cmake-env/bin/pip" install --only-binary=:all: cmake
-            echo "$RUNNER_TEMP/cmake-env/bin" >> "$GITHUB_PATH"
-            export PATH="$RUNNER_TEMP/cmake-env/bin:$PATH"
-          fi
-          cmake --version
-
-      - name: Ensure ninja
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v ninja >/dev/null; then
-            echo "Using installed ninja"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install ninja
-          fi
-          command -v ninja >/dev/null || exit 1
-
-      - name: Ensure pkgconf
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v pkgconf >/dev/null; then
-            echo "Using installed pkgconf"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install pkgconf
-          fi
-          command -v pkgconf >/dev/null || exit 1
-
-      - name: Ensure dtc
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v dtc >/dev/null && command -v fdtget >/dev/null && command -v fdtput >/dev/null; then
-            echo "Using installed dtc"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install dtc
-          fi
-          command -v dtc >/dev/null && command -v fdtget >/dev/null && command -v fdtput >/dev/null || exit 1
-
-      - name: Ensure mtools
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v mformat >/dev/null && command -v mcopy >/dev/null; then
-            echo "Using installed mtools"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install mtools
-          fi
-          command -v mformat >/dev/null && command -v mcopy >/dev/null || exit 1
-
-      - name: Ensure unifdef
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v unifdef >/dev/null; then
-            echo "Using installed unifdef"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install unifdef
-          fi
-          command -v unifdef >/dev/null || exit 1
-
-      - name: Ensure zstd
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v zstd >/dev/null; then
-            echo "Using installed zstd"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install zstd
-          fi
-          command -v zstd >/dev/null || exit 1
-
-      - name: Build pinned glslang with runner CMake
-        timeout-minutes: 35
-        run: |
-          set -euo pipefail
-          if ! command -v glslangValidator >/dev/null; then
-            src="$RUNNER_TEMP/glslang-src"
-            build="$RUNNER_TEMP/glslang-build"
-            rev=8a85691a0740d390761a1008b4696f57facd02c4
-            git init -q "$src"
-            python3 "$RUNNER_TEMP/retry.py" 120 git -C "$src" fetch --depth=1 https://github.com/KhronosGroup/glslang.git "$rev"
-            git -C "$src" checkout --detach "$rev"
-            test "$(git -C "$src" rev-parse HEAD)" = "$rev"
-            cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=ON
-            cmake --build "$build" --target glslang-standalone --parallel 3
-            mkdir -p "$RUNNER_TEMP/shader-tools"
-            install -m 755 "$build/StandAlone/glslang" "$RUNNER_TEMP/shader-tools/glslangValidator"
-            export PATH="$RUNNER_TEMP/shader-tools:$PATH"
-            echo "$RUNNER_TEMP/shader-tools" >> "$GITHUB_PATH"
-          fi
-          glslangValidator --version
-          printf '%s\n' '#version 450' 'void main(){gl_Position=vec4(0.0);}' > "$RUNNER_TEMP/smoke.vert"
-          glslangValidator -V "$RUNNER_TEMP/smoke.vert" -o "$RUNNER_TEMP/smoke.spv"
-          test -s "$RUNNER_TEMP/smoke.spv"
-
-      - name: Ensure rustup
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null; then
-            echo "Using installed rustup"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install rustup
-          fi
-          command -v rustup >/dev/null || exit 1
-
-      - name: Ensure blacktop/tap/ipsw
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v ipsw >/dev/null; then
-            echo "Using installed blacktop/tap/ipsw"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install blacktop/tap/ipsw
-          fi
-          command -v ipsw >/dev/null || exit 1
-
-      - name: Ensure age
-        timeout-minutes: 26
-        run: |
-          set -euo pipefail
-          if command -v age >/dev/null; then
-            echo "Using installed age"
-          else
-            python3 "$RUNNER_TEMP/retry.py" 450 brew install age
-          fi
-          command -v age >/dev/null || exit 1
-
-      - name: Prepare pinned Rust toolchain
-        timeout-minutes: 20
-        run: |
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
             PARSED=$(python3 - <<'PY'
@@ -440,47 +263,10 @@ jobs:
             )
             [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
           fi
-          if ! rustup component list --installed --toolchain "$RUST_CHANNEL" 2>/dev/null | grep -q '^rust-src'; then
-            python3 "$RUNNER_TEMP/retry.py" 330 rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
 
-      - name: Bind versioned LLVM paths and test ARM64 UEFI linking
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
-          TOOLS="$GITHUB_WORKSPACE/uefi-toolchain"
-          mkdir -p "$TOOLS"
-          for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -s "$LLVM_PREFIX/bin/$t" "$TOOLS/$t"
-          done
-          host=$(rustc -vV | awk '/^host:/ {print $2}')
-          rustlld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-          for linker in "$LLVM_PREFIX/bin/lld-link" "$(brew --prefix)/opt/lld/bin/lld-link" "$rustlld"; do
-            if [ -x "$linker" ]; then ln -s "$linker" "$TOOLS/lld-link"; break; fi
-          done
-          "$TOOLS/lld-link" --version
-          echo 'void entry(void) {}' > "$RUNNER_TEMP/linktest.c"
-          "$TOOLS/clang" --target=aarch64-pc-windows-msvc -ffreestanding -c "$RUNNER_TEMP/linktest.c" -o "$RUNNER_TEMP/linktest.obj"
-          "$TOOLS/lld-link" /machine:arm64 /entry:entry /subsystem:efi_application /nodefaultlib "/out:$RUNNER_TEMP/linktest.efi" "$RUNNER_TEMP/linktest.obj"
-          file "$RUNNER_TEMP/linktest.efi"
-          test -s "$RUNNER_TEMP/linktest.efi"
-          # Device scripts query the unversioned Homebrew opt directory.
-          opt="$(brew --prefix)/opt/llvm"
-          if [ ! -e "$opt" ] && [ ! -L "$opt" ]; then ln -s "$LLVM_PREFIX" "$opt"; fi
-          test -x "$(brew --prefix llvm)/bin/llvm-objcopy"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "CLANG_BIN=$TOOLS/" >> "$GITHUB_ENV"
-          echo "NATIVE_METAL_DIR=$GITHUB_WORKSPACE/NativeMetal" >> "$GITHUB_ENV"
-          echo "UNIXNU_NATIVEMETAL_DIR=$GITHUB_WORKSPACE/NativeMetal" >> "$GITHUB_ENV"
-
-      - name: Validate build tools and free space
-        timeout-minutes: 3
-        run: |
-          df -h .
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          # Fail fast, naming the tool, before building.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
                    mformat mcopy ipsw unifdef zstd; do
@@ -518,73 +304,22 @@ jobs:
               out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
           PY
 
-      - uses: actions/cache@v4
-        if: inputs.os == '27'
-        with:
-          path: UniXNU/.cache/apple-auth-deps
-          key: apple-auth-deps-v0.1.3-mbedtls-3.6.2-${{ hashFiles('UniXNU/scripts/apple-auth-compat/anisetted/apple-auth-store-v1-md.patch') }}-${{ inputs.os }}
-
-      - uses: actions/cache/restore@v4
-        id: data-cache
-        if: steps.refs.outputs.uses_seed == 'true'
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-
-      - name: prepare preserved Data seed
-        if: steps.refs.outputs.uses_seed == 'true'
-        env:
-          INIT_DATA: ${{ inputs.init_data }}
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, urllib.request
-          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs', {})
-          path = pathlib.Path(os.environ['WORK_DIR']) / 'runtime/data.dbr'
-          url = (inputs.get('data_seed_url') or '').strip()
-          digest = (inputs.get('data_seed_sha256') or '').strip().lower()
-          if url:
-              print('::add-mask::' + url)
-              if not url.startswith('https://') or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-                  raise SystemExit('A seed URL requires HTTPS and its SHA-256')
-              with urllib.request.urlopen(url, timeout=120) as source:
-                  data = source.read(64 * 1024 * 1024 + 1)
-              if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
-                  raise SystemExit('Seed size or SHA-256 mismatch')
-              if path.exists() and path.read_bytes() != data:
-                  raise SystemExit('Saved seed differs; preserve and inspect it instead of replacing this installation')
-              path.parent.mkdir(parents=True, exist_ok=True)
-              path.write_bytes(data)
-          if not path.is_file() and os.environ['INIT_DATA'] != 'true':
-              raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
-          PY
-
-      - name: Check ARM64 CAS code generation for the XNU clutch scheduler
-        working-directory: UniXNU
+      - name: Test pen, orientation and external DisplayPort
+        working-directory: device
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/check-cas.c" <<'C'
-          #if !defined(__arm64__) || !defined(__ARM_FEATURE_ATOMICS)
-          #error ARM64 LSE support is required
-          #endif
-          int update(int *p, int old, int val) {
-            return __atomic_compare_exchange_n(p, &old, val, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-          }
-          C
-          xcrun -sdk iphoneos clang -arch arm64 -march=armv8.2-a -O2 -S "$RUNNER_TEMP/check-cas.c" -o "$RUNNER_TEMP/check-cas.s"
-          grep -E '^[[:space:]]+cas(al|a|l)?[[:space:]]' "$RUNNER_TEMP/check-cas.s"
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('scripts/build-xnu-4k-baseline.sh')
-          text = p.read_text()
-          marker = 'NATIVE_PAN=${XNU_NATIVE_PAN:-0}'
-          assert text.count(marker) == 1 and 'sched_clutch.o_CFLAGS_ADD' not in text
-          flags = 'EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.2-a -D__ARM_ARCH_8_2__=1")'
-          p.write_text(text.replace(marker,flags + chr(10) + marker))
-          PY
-          bash -n scripts/build-xnu-4k-baseline.sh
+          python3 scripts/check-sheng-pen-host.py
+          python3 scripts/check-qsh-als-host.py
+          python3 scripts/check-sheng-dp-host.py
+
+      - name: Build signed rotation and keyboard companion
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/build-tablet-ui.py build/tablet-ui
+          (cd build/tablet-ui && shasum -a 256 -c SHA256SUMS)
+          COPYFILE_DISABLE=1 tar -czf "$GITHUB_WORKSPACE/tablet-ui.tar.gz" -C build tablet-ui
+          python3 scripts/select-tablet-profile.py rotation
 
       - name: package
         working-directory: device
@@ -616,21 +351,78 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
-
       - name: Encrypt installation files for local retrieval
         env:
           OUT: ${{ steps.refs.outputs.work_dir }}
         run: |
           set -euo pipefail
           command -v age
+          cp tablet-ui.tar.gz "$OUT/"
           cd "$OUT"
+          python3 - <<'PY'
+          import struct
+          with open("runtime/data.dbr","rb") as f:
+              magic, version, block, size, count = struct.unpack("<8sIIQQ", f.read(32))
+          if (magic,version,block,size) != (b"DBRDISK1",1,4096,136*2**30) or not count:
+              raise SystemExit("Unexpected Data geometry")
+          PY
+          shasum -a 256 runtime/data.dbr > "$GITHUB_WORKSPACE/seed.sha256"
           test -s boot/boot-12gb.img
           test -s runtime/data.dbr
-          tar -cf - boot/boot-12gb.img payload/payload.img kernel/kernel.macho package.manifest.json runtime/data.dbr runtime/inputs.json | age -r age1962h4wzjlhz4dmruvu8gvm3m75zdp4jmhsas755rhcj0slj6zpasr4haj2 -o "$GITHUB_WORKSPACE/boot.tar.age"
+          COPYFILE_DISABLE=1 tar -cf - tablet-ui.tar.gz boot/boot-12gb.img payload/payload.img kernel/kernel.macho package.manifest.json runtime/data.dbr runtime/inputs.json | age -r age1962h4wzjlhz4dmruvu8gvm3m75zdp4jmhsas755rhcj0slj6zpasr4haj2 -o "$GITHUB_WORKSPACE/boot.tar.age"
       - uses: actions/upload-artifact@v4
         with:
           name: encrypted-boot-12gb
           path: boot.tar.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Build three-layer fallback using the same Data volume
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INIT_DATA: ${{ inputs.init_data }}
+          OS_PROFILE: ${{ inputs.os }}
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram }}
+          USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
+          args=(
+            --os "$OS_PROFILE"
+            --page-size "$PAGE_SIZE"
+            --ram "$RAM_TARGET"
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+          )
+          if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
+            args+=(--init-data)
+          fi
+          python3 scripts/select-tablet-profile.py multilayer
+          scripts/package.sh "${args[@]}"
+
+      - name: Check Data identity and encrypt fallback
+        env:
+          OUT: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          set -euo pipefail
+          command -v age
+          cd "$OUT"
+          shasum -a 256 -c "$GITHUB_WORKSPACE/seed.sha256"
+          test -s boot/boot-12gb.img
+          COPYFILE_DISABLE=1 tar -cf - boot/boot-12gb.img payload/payload.img kernel/kernel.macho package.manifest.json runtime/data.dbr runtime/inputs.json | age -r age1962h4wzjlhz4dmruvu8gvm3m75zdp4jmhsas755rhcj0slj6zpasr4haj2 -o "$GITHUB_WORKSPACE/fallback.tar.age"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-fallback-12gb
+          path: fallback.tar.age
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
