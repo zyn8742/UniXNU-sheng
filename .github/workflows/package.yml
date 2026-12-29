@@ -561,6 +561,31 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: Check ARM64 CAS code generation for the XNU clutch scheduler
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/check-cas.c" <<'C'
+          #if !defined(__arm64__) || !defined(__ARM_FEATURE_ATOMICS)
+          #error ARM64 LSE support is required
+          #endif
+          int update(int *p, int old, int val) {
+            return __atomic_compare_exchange_n(p, &old, val, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+          }
+          C
+          xcrun -sdk iphoneos clang -arch arm64 -march=armv8.2-a -O2 -S "$RUNNER_TEMP/check-cas.c" -o "$RUNNER_TEMP/check-cas.s"
+          grep -E '^[[:space:]]+cas(al|a|l)?[[:space:]]' "$RUNNER_TEMP/check-cas.s"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/build-xnu-4k-baseline.sh')
+          text = p.read_text()
+          marker = 'NATIVE_PAN=${XNU_NATIVE_PAN:-0}'
+          assert text.count(marker) == 1 and 'sched_clutch.o_CFLAGS_ADD' not in text
+          flags = 'EXTRA_MAKE_ARGS+=("sched_clutch.o_CFLAGS_ADD=-march=armv8.2-a -D__ARM_ARCH_8_2__=1")'
+          p.write_text(text.replace(marker,flags + chr(10) + marker))
+          PY
+          bash -n scripts/build-xnu-4k-baseline.sh
+
       - name: package
         working-directory: device
         env:
